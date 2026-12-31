@@ -259,6 +259,7 @@ def test_the_scribe_request_carries_the_configured_language_as_language_code():
     assert request.url == "https://api.elevenlabs.io/v1/speech-to-text"
     assert b'name="language_code"\r\n\r\nru\r\n' in request.body
     assert b'name="model_id"\r\n\r\nscribe_v1\r\n' in request.body
+    assert b'name="tag_audio_events"\r\n\r\nfalse\r\n' in request.body
 
 
 def test_an_empty_language_leaves_scribe_to_auto_detect():
