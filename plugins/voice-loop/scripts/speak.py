@@ -166,6 +166,8 @@ import itertools
 import json
 import os
 import platform
+import queue
+import threading
 import re
 import shlex
 import shutil
@@ -237,11 +239,14 @@ PLAYBACK_POLLS = 80
 # rather than dropped. The bound is a COUNT of polls for the same reason PLAYBACK_POLLS is — that
 # is the bound a test can drive with a fake sleep — and FLUSH_POLLS * FLUSH_POLL is 12.5 s.
 #
-# THE THREE SLEEP BUDGETS COMPOSE, in sequence, inside one main(): sum(BACKOFF) 2.65 s +
-# PLAYBACK_POLLS * PLAYBACK_POLL 20 s + FLUSH_POLLS * FLUSH_POLL 12.5 s = 35.15 s. This is not a
+# THE FOUR SLEEP BUDGETS COMPOSE, in sequence, inside one main(): sum(BACKOFF) 2.65 s +
+# PLAYBACK_POLLS * PLAYBACK_POLL 20 s + FLUSH_POLLS * FLUSH_POLL 12.5 s +
+# RECORDING_HOLD_TIMEOUT 45 s = 80.15 s. This is not a
 # wall-clock ceiling: parsing the growing transcript and other work can add time. The structural
 # deadline below is checked once per poll against the hook's own timeout budget.
 HOOK_BUDGET_S = 90
+RECORDING_HOLD_TIMEOUT = 45.0
+RECORDING_HOLD_POLL = 0.25
 FLUSH_POLL = 0.25
 FLUSH_POLLS = 50
 
@@ -1674,7 +1679,111 @@ def _player_argv(player: str, wav: str) -> list[str]:
     return shlex.split(player) + [wav]
 
 
-def _play_stream(audio_iter, s: dict, t0: float) -> tuple[int, int, int, int | None]:
+class _RecordingHold:
+    def __init__(self, deadline):
+        """Initialize a bounded recording hold.
+
+        Args:
+            deadline: The hook deadline on the monotonic clock.
+        """
+        self.deadline = deadline
+        self.started = None
+        self.next_log = 10.0
+        self.dropped = False
+        self.was_live = False
+
+    def live(self):
+        """Check the recorder claim and the hold bounds."""
+        if self.dropped:
+            return True
+        live = contracts.recording_is_live(os.path.join(_STATE_DIR, "dictate.pid"))
+        now = time.monotonic()
+        was_live = self.was_live
+        self.was_live = live
+        if self.started is not None and (live or was_live):
+            waited = now - self.started
+            if now >= self.deadline:
+                log("hold: hook deadline reached while a recording was live — dropping held utterance")
+                self.dropped = True
+            elif waited >= RECORDING_HOLD_TIMEOUT:
+                log(f"recording still live after {waited:.0f}s — dropping held utterance")
+                self.dropped = True
+            if waited >= self.next_log and not self.dropped:
+                log(f"recording live — waiting to speak ({waited:.0f}s)")
+                self.next_log += 10.0
+        if live and self.started is None:
+            self.started = now
+        return live
+
+    def wait(self):
+        """Poll until recording ends or the hold expires."""
+        while self.live():
+            if self.dropped:
+                return False
+            remaining = min(self.deadline, self.started + RECORDING_HOLD_TIMEOUT) - time.monotonic()
+            time.sleep(max(0, min(RECORDING_HOLD_POLL, remaining)))
+        return not self.dropped
+
+
+def _recording_gated_audio(audio_iter, hold, before_play):
+    """Drain an open source during recording holds and release audio in order."""
+    source = iter(audio_iter)
+    pending = None
+    stopped = threading.Event()
+
+    def drain():
+        try:
+            while not stopped.is_set():
+                try:
+                    chunk = next(source)
+                except StopIteration:
+                    break
+                if not stopped.is_set():
+                    pending.put(chunk)
+        except Exception as err:
+            log(f"audio source failed: {err}")
+        finally:
+            pending.put(None)
+
+    try:
+        while True:
+            if pending is None and hold.live():
+                pending = queue.Queue()
+                threading.Thread(target=drain, daemon=True).start()
+            if pending is None:
+                try:
+                    chunk = next(source)
+                except StopIteration:
+                    return
+                before_play()
+                if hold.live():
+                    pending = queue.Queue()
+                    pending.put(chunk)
+                    threading.Thread(target=drain, daemon=True).start()
+            if pending is not None:
+                if not hold.wait():
+                    return
+                try:
+                    chunk = pending.get(timeout=RECORDING_HOLD_POLL)
+                except queue.Empty:
+                    continue
+                before_play()
+                if chunk is None:
+                    return
+            if not hold.wait():
+                return
+            yield chunk
+    finally:
+        stopped.set()
+        if pending is not None:
+            while True:
+                try:
+                    pending.get_nowait()
+                except queue.Empty:
+                    break
+
+
+def _play_stream(audio_iter, s: dict, t0: float, *, hold=None) -> tuple[int, int, int, int | None]:
     """Produce chunk N+1 while chunk N plays. The source is ANY iterator of playable audio bytes —
     locally-synthesized sentence chunks and decoded SSE chunks enter the same queue. One player
     subprocess per chunk; the next Popen is issued the moment the previous .wait() returns, so the
@@ -1689,6 +1798,7 @@ def _play_stream(audio_iter, s: dict, t0: float) -> tuple[int, int, int, int | N
 
     Returns (chunks_played, total_bytes, first_audio_ms, last_rc), where first_audio_ms is
     t0 -> the spawn of the first player process, and -1 when nothing ever played."""
+    hold = hold or _RecordingHold(t0 + HOOK_BUDGET_S)
     player_template = s["player"]
     # Acoustic echo cancellation: when speak.sink names a PipeWire sink, route audio into it so the
     # echo canceller can subtract it from the mic signal. pw-play --target does this natively; aplay
@@ -1731,12 +1841,11 @@ def _play_stream(audio_iter, s: dict, t0: float) -> tuple[int, int, int, int | N
             proc_wav = None
 
     try:
-        for audio in audio_iter:  # the pull overlaps with the previous chunk's playback
+        for audio in _recording_gated_audio(audio_iter, hold, reap):
             fd, wav = tempfile.mkstemp(prefix="voice-loop-speak-")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(audio)
             _live["files"].add(wav)
-            reap()  # let the previous chunk finish before starting this one
             proc_started_at = time.monotonic()  # delivery is confirmed only after a zero exit
             try:
                 proc = subprocess.Popen(
@@ -1770,7 +1879,7 @@ def _play_stream(audio_iter, s: dict, t0: float) -> tuple[int, int, int, int | N
     return played, total_bytes, first_ms, rc
 
 
-def play_text(text: str, s: dict, t0: float, *, extract_ms: int) -> bool:
+def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) -> bool:
     """Everything from "who makes the sound" to the timings log — one text, spoken.
 
     This is the whole playback tail the marked-line flow grew: the local ``tts.command`` path, the
@@ -1785,6 +1894,9 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int) -> bool:
     alerts are about, so "did this reach a player" is the difference between a page and permanent
     silence. Same fact the "nothing played" log line already stated, given to the caller.
     """
+    hold = _RecordingHold(t0 + HOOK_BUDGET_S if deadline is None else deadline)
+    if not hold.wait():
+        return False
     if s["command"]:
         # tts.command: speak locally without any server (e.g. "say -v Milena" on macOS, or a
         # piper pipeline). The command receives the text on stdin and produces the sound itself
@@ -1854,7 +1966,7 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int) -> bool:
             try:
                 source = stream_source(conn.makefile("rb"))
                 if source is not None:
-                    result = _play_stream(source, s, t0)
+                    result = _play_stream(source, s, t0, hold=hold)
                     via = "stream-cloud"
                 else:
                     cloud_stream_degraded = True
@@ -1882,7 +1994,7 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int) -> bool:
                     # is waited out HERE, which is exactly why _play_stream measures from t0.
                     source = stream_source(resp)
                     if source is not None:
-                        result = _play_stream(source, s, t0)
+                        result = _play_stream(source, s, t0, hold=hold)
                         via = "stream"
                     else:
                         log("stream died before its first chunk — falling back to /tts")
@@ -1900,11 +2012,11 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int) -> bool:
             # took the turn above and never reached here.
             local = dict(s)
             local["backend"] = "lan"
-            result = _play_stream(_synthesized_audio(chunk_sentences(text), local, ""), s, t0)
+            result = _play_stream(_synthesized_audio(chunk_sentences(text), local, ""), s, t0, hold=hold)
             via = "stream-cloud-degraded"
         else:
             # blob path: the client does the sentence chunking (older server, cloud, or fallback)
-            result = _play_stream(_synthesized_audio(chunk_sentences(text), s, key), s, t0)
+            result = _play_stream(_synthesized_audio(chunk_sentences(text), s, key), s, t0, hold=hold)
     played, total_bytes, first_ms, rc = result
     total_ms = int((time.monotonic() - t0) * 1000)
     if played:
@@ -2666,7 +2778,7 @@ def main() -> int:
         # nothing, so the reason rides the lock object to here and is logged exactly once.
         if isinstance(lock, _NoLock) and lock.reason:
             log(lock.reason)
-        play_text(text, s, t0, extract_ms=extract_ms)
+        play_text(text, s, t0, extract_ms=extract_ms, deadline=deadline)
         return 0
     finally:
         _clear_pidfile()

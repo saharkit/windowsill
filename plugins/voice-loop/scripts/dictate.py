@@ -307,7 +307,7 @@ _PASTE_LOCK_PATH = os.path.join(_STATE_DIR, "dictate-paste-lock")
 # A freshly O_EXCL-claimed pidfile holds no pid for only milliseconds (until the recorder is
 # spawned and its pid written). An EMPTY/unparseable pidfile older than this is dead garbage from
 # a crashed invocation and is removed — otherwise the toggle would wedge until a manual rm.
-_CLAIM_GRACE_SECONDS = 5.0
+_CLAIM_GRACE_SECONDS = contracts.CLAIM_GRACE_SECONDS
 
 
 def log(message: str) -> None:
@@ -1424,148 +1424,10 @@ _WIN_CTRL_C_EVENT = 0
 _WIN_ATTACH_PARENT_PROCESS = -1
 
 
-class _Kernel32:  # pragma: windows-only — the raw Windows kernel32 boundary, and the only region here a non-Windows runtime cannot enter
-    """The ONE place this script speaks to kernel32.
-
-    It holds no decisions. Every console entry point is a *bound* foreign function, every method is
-    a single foreign call plus the values that call produced, and there is not one ``if`` in the
-    class. The branching that used to surround these calls now lives in ``_win_pid_alive``,
-    ``_win_image_is_recorder`` and ``_console_ctrl_c``, which take one of these objects as an
-    argument — so those decisions are exercised on every platform, and what is left here has
-    nothing to get wrong.
-    """
-
-    def __init__(self) -> None:
-        import ctypes
-
-        # use_last_error (not a bare windll): ctypes itself makes Win32 calls between our failing
-        # call and the error read, so kernel32.GetLastError() can report a stale code and misread
-        # access-denied as no-such-process. ctypes.get_last_error() is captured at the boundary and
-        # is the reliable read.
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        # Without argtypes/restype ctypes truncates a 64-bit handle to a C int on 64-bit Python —
-        # exactly the class of defect that only shows up on the platform no lane runs. Declare
-        # every signature.
-        kernel32.OpenProcess.argtypes = (
-            ctypes.c_uint32,  # dwDesiredAccess
-            ctypes.c_int,  # bInheritHandle
-            ctypes.c_uint32,  # dwProcessId
-        )
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.WaitForSingleObject.argtypes = (
-            ctypes.c_void_p,  # hHandle
-            ctypes.c_uint32,  # dwMilliseconds
-        )
-        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-        kernel32.CloseHandle.restype = ctypes.c_int
-        kernel32.QueryFullProcessImageNameW.argtypes = (
-            ctypes.c_void_p,  # hProcess
-            ctypes.c_uint32,  # dwFlags (0 = the Win32 path form)
-            ctypes.c_wchar_p,  # lpExeName
-            ctypes.POINTER(ctypes.c_uint32),  # lpdwSize (in TCHARs, in and out)
-        )
-        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
-        self._ctypes = ctypes
-        self._kernel32 = kernel32
-        # The console entry points are BOUND, not wrapped. A wrapper body would be a statement no
-        # runner can execute without raising a console-wide Ctrl+C through the test runner itself;
-        # bound here, they are declared by the same constructor the process probes already run.
-        self.console_cp = kernel32.GetConsoleCP
-        self.free_console = kernel32.FreeConsole
-        self.attach_console = kernel32.AttachConsole
-        self.set_ctrl_handler = kernel32.SetConsoleCtrlHandler
-        self.generate_ctrl_event = kernel32.GenerateConsoleCtrlEvent
-
-    def open_process(self, access: int, pid: int):
-        """(handle, last_error). The error is captured at the boundary and is meaningful only when
-        the handle is falsy — reading it after a success is allowed and ignored."""
-        handle = self._kernel32.OpenProcess(access, False, pid)
-        return handle, self._ctypes.get_last_error()
-
-    def wait(self, handle, milliseconds: int) -> int:
-        return self._kernel32.WaitForSingleObject(handle, milliseconds)
-
-    def close(self, handle) -> None:
-        self._kernel32.CloseHandle(handle)
-
-    def image_name(self, handle):
-        """(ok, path). The buffer is read back either way — it is zero-initialised, so a failed
-        call yields the empty string and `ok` is what the caller decides on."""
-        size = self._ctypes.c_uint32(32768)
-        buffer = self._ctypes.create_unicode_buffer(size.value)
-        ok = self._kernel32.QueryFullProcessImageNameW(handle, 0, buffer, self._ctypes.byref(size))
-        return bool(ok), buffer.value
-
-
-def _kernel32_api(api_factory=None):
-    """Build the kernel32 boundary, or None when it cannot be built.
-
-    A ctypes foreign function reports failure by RETURN CODE and does not raise — but BUILDING the
-    boundary genuinely can: ``ctypes.WinDLL`` raises OSError when the library will not load, and a
-    missing export raises AttributeError on lookup, which is exactly what a non-Windows runtime
-    does with ``ctypes.WinDLL`` itself. None means "cannot ask", and every caller reads it as such
-    rather than as an answer. ``api_factory`` is the seam: pass one and the Windows decision path
-    runs against it on any host.
-    """
-    try:
-        return (api_factory or _Kernel32)()
-    except (OSError, AttributeError):
-        return None
-
-
-def _win_pid_alive(pid: int, api) -> bool:
-    """The Windows liveness DECISION, given the kernel32 boundary — no ctypes in sight.
-
-    Split out of ``_pid_alive`` so every arm below is exercised on every platform: which pid a CI
-    runner may or may not open is a property of the runner, and the answer this function gives to
-    each Win32 outcome is not."""
-    handle, error = api.open_process(_WIN_SYNCHRONIZE | _WIN_PROCESS_QUERY_LIMITED_INFORMATION, pid)
-    if not handle:
-        if error == _WIN_ERROR_ACCESS_DENIED:
-            # Exists but is not ours to open — the Windows twin of the POSIX arm's
-            # PermissionError -> True, kept answering the same way on both arms.
-            return True
-        # Anything else (ERROR_INVALID_PARAMETER, 87, is "no such process") we cannot ask:
-        # report dead rather than kill what we cannot see.
-        return False
-    try:
-        wait = api.wait(handle, 0)
-        if wait == _WIN_WAIT_TIMEOUT:
-            return True  # still running
-        if wait == _WIN_WAIT_OBJECT_0:
-            return False  # exited
-        return False  # WAIT_FAILED or anything else: cannot ask, report dead
-    finally:
-        api.close(handle)  # every path that opened it closes it
-
-
-def _pid_alive(pid: int, api_factory=None) -> bool:
-    """Is *pid* a live process? POSIX uses the signal-0 idiom; on Windows there IS no signal 0 —
-    os.kill maps straight to TerminateProcess, so the same call would TERMINATE the very process
-    it is probing. The Windows arm opens a kernel32 handle and polls it with a zero timeout — no
-    subprocess, because both callers ask this per poll iteration and a spawned tasklist.exe per
-    ask is a per-iteration process launch.
-
-    ``api_factory`` lifts the platform fact out of the ambient ``os.name``: pass a boundary and the
-    Windows arm answers on any host, which is how its decisions are tested where kernel32 is
-    absent."""
-    if pid <= 0:
-        return False
-    if api_factory is None and os.name != "nt":
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        return True
-    api = _kernel32_api(api_factory)
-    if api is None:
-        return False  # kernel32 is not what we expect: report dead, do not fall back to spawn
-    return _win_pid_alive(pid, api)
+_Kernel32 = contracts._Kernel32
+_kernel32_api = contracts._kernel32_api
+_win_pid_alive = contracts._win_pid_alive
+_pid_alive = contracts._pid_alive
 
 
 def _console_ctrl_c(pid: int, console) -> bool:

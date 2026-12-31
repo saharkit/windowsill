@@ -79,7 +79,7 @@ list read forwards rather than backwards —
 - the Windows-only no-`killpg` arm of `_kill_process_group`, and the `sys.platform == "win32"` arm
   of the kill helper (`speak.py`);
 - the macOS-only `_ps_cmdline_of` helper that wraps `ps -p` (`speak.py`);
-- the single Windows-`ctypes` boundary class `_Kernel32` in `dictate.py` — the three
+- the single Windows-`ctypes` boundary class `_Kernel32` in `contracts.py` — the three
   `os.name == "nt"` bodies that used to sit inside `_pid_alive`, `_win_console_ctrl_c` and
   `_win_pid_is_recorder` were split into a boundary (kernel32 calls, no branching) and decisions
   (branching, no kernel32), so only the boundary is platform-bound now;
@@ -140,8 +140,7 @@ The three bodies are now split in two:
 Every one of the 19 statements and all 8 partial branches now has a test that runs on all three
 legs, including the successful console Ctrl+C: the sequence, and the order the console state is
 restored in, are ordinary code once the kernel32 calls are somebody else's object. Nothing was
-excluded and no marker was added — the `pragma: windows-only` count in `dictate.py` went from three
-to one, and the one that remains is on `_Kernel32`.
+excluded and no marker was added — the `pragma: windows-only` count in `dictate.py` is zero; its boundary marker now lives on `_Kernel32` in `contracts.py`.
 
 What is left is `_Kernel32` itself, 25 statements and no branches. It is measured, not excluded, and
 the Windows leg is what executes it: the constructor runs on every `_pid_alive` call there, and
@@ -192,8 +191,8 @@ The hook side earns its guarantee on a separate axis, so it gets a numbered list
    late line its polls (asserted end to end through the real `main()`, with nothing playing at
    all), a file that stops growing ends the wait, an idle one costs a single `stat` and keeps the
    2.65 s exactly, and the whole extension is bounded by a poll count like the queue's is. The
-   three waits **compose in sequence** inside one firing — 2.65 s of ladder + up to 20 s of waiting
-   out a wedged player + up to 12.5 s of a still-growing transcript = **35.15 s of sleep budget**.
+   four waits **compose in sequence** inside one firing — 2.65 s of ladder + up to 20 s of waiting
+   out a wedged player + up to 12.5 s of a still-growing transcript + up to 45 s yielding to a recording = **80.15 s of sleep budget**.
    That is not a wall-clock bound: every poll re-parses the transcript from byte zero, so parse time
    can dominate on a growing multi-MB file. The hook also carries a structural `t0 + HOOK_BUDGET_S`
    deadline checked per poll. The test pins the sleep budget and the deadline relation separately. The wait is
@@ -577,3 +576,17 @@ the WSL2 route should say so rather than imply the hotkey step applies.
 with `set: -: invalid option` and a run of `$'\r'` errors: the `.sh` files carried CRLF from a Windows
 checkout under system-level `core.autocrlf=true`. The pass ran from an LF copy and left the checkout
 untouched; the repository-side fix is a `.gitattributes` with `*.sh text eol=lf`.
+
+### Recording deferral
+
+Speech yields to `dictate.pid` before opening any audio source and before each player spawn.
+Incomplete claims receive the shared five-second grace; parseable PIDs use the shared liveness
+probe without signalling the recorder. The microphone remains available throughout. An open
+source drains into an ordered buffer during the hold. The earlier of 45 seconds and the hook
+deadline drops that buffer; takeover exits through the existing signal cleanup. The spoken
+ledger remains claimed on all three exits.
+
+The recording-deferral harness cases capture source opening, playback, transcript, ledger and logs
+under a controlled monotonic clock. They cover claim age, PID liveness, polling and waiting logs,
+source end/error, ordered release, whole-buffer discard, takeover, replay suppression and lock
+cleanup. A recording that begins during an already-playing chunk can still overlap that chunk.
