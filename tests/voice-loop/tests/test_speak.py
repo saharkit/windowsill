@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -5613,3 +5614,205 @@ def test_windows_process_is_live_polls_a_handle_it_could_open():
     """
 
     assert speak._windows_process_is_live(os.getpid()) is True
+
+
+@pytest.mark.parametrize("claim,age,alive,expected", [
+    (None, 0, False, False), (b"", 0, False, True),
+    (b"broken", 5, False, True), (b"", 5.01, True, False),
+    (b"broken", 6, True, False), (b"123", 99, True, True),
+    (b"123", 0, False, False),
+])
+def test_recording_claim_liveness(state, monkeypatch, claim, age, alive, expected):
+    """L2: catch missing claim grace, stale claims, and ignoring PID liveness."""
+    path = state / "dictate.pid"
+    if claim is not None:
+        path.write_bytes(claim)
+        os.utime(path, (100 - age, 100 - age))
+    monkeypatch.setattr(speak.contracts.time, "time", lambda: 100)
+    monkeypatch.setattr(speak.contracts, "_pid_alive", lambda pid: alive)
+    assert speak.contracts.recording_is_live(str(path)) is expected
+
+
+@pytest.fixture
+def recording_harness(state, monkeypatch):
+    """Capture playback and drive the hold with an explicit clock."""
+    clock = FakeClock(0)
+    sleeps, playback, logs = [], [], []
+    monkeypatch.setattr(speak.time, "monotonic", clock)
+    monkeypatch.setattr(speak.time, "sleep", lambda seconds: (sleeps.append(seconds), clock.advance(seconds)))
+    monkeypatch.setattr(speak, "log", logs.append)
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: True)
+
+    def player(argv, **kwargs):
+        playback.append((clock(), Path(argv[-1]).read_bytes()))
+        return FakePlayerProcess(clock, 0)
+
+    monkeypatch.setattr(speak.subprocess, "Popen", player)
+    return clock, sleeps, playback, logs
+
+
+@pytest.mark.parametrize("backend", ["stream", "holder", "blob"])
+def test_recording_defers_source_and_keeps_reply_out_of_transcript(state, monkeypatch, recording_harness, backend):
+    """L1 composition: a source opened before the lower hold would leak reply words."""
+    clock, sleeps, playback, logs = recording_harness
+    opened, transcript = [], ["operator words"]
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: clock() < 1)
+    s = speak.resolve_settings({}, "Linux")
+
+    def audio():
+        opened.append(clock())
+        return WAV_A
+
+    monkeypatch.setattr(speak, "synthesize", lambda *args: audio())
+    if backend == "stream":
+        monkeypatch.setattr(speak, "_get", lambda *args: b'{"streaming":true}')
+        monkeypatch.setattr(speak, "_open_stream", lambda *args: (audio(), io.BytesIO())[1])
+        monkeypatch.setattr(speak, "stream_source", lambda resp: iter([WAV_A]))
+    elif backend == "holder":
+        s["backend"] = "cloud"
+        monkeypatch.setattr(speak, "read_key", lambda env: "test-key")
+        monkeypatch.setattr(speak, "cloud_streaming_wanted", lambda settings: True)
+        # BytesIO is a real stream; only the socket's makefile adapter is needed.
+        class Connection(io.BytesIO):
+            def makefile(self, mode):
+                return self
+        monkeypatch.setattr(speak, "_connect_stream_holder", lambda *args: (audio(), Connection())[1])
+        monkeypatch.setattr(speak, "stream_source", lambda resp: iter([WAV_A]))
+    else:
+        monkeypatch.setattr(speak, "_get", lambda *args: None)
+    assert speak.play_text("deferred reply", s, 0, extract_ms=0)
+    transcript.extend("deferred reply" for at, _ in playback if at < 1)
+    assert opened == [1]
+    assert playback == [(1, WAV_A)]
+    assert transcript == ["operator words"]
+    assert sleeps == [0.25] * 4
+
+
+@pytest.mark.parametrize("source_open", [False, True])
+@pytest.mark.parametrize("exit_kind,limit,reason", [
+    ("timeout", 45, "recording still live after 45s — dropping held utterance"),
+    ("deadline", 3.125, "hold: hook deadline reached while a recording was live — dropping held utterance"),
+    ("takeover", 0.5, None),
+])
+def test_recording_deferral_main_discards_without_replay_and_releases_lock(state, monkeypatch, recording_harness, exit_kind, limit, reason, source_open):
+    """L1 junction: dropping audio must retain the ledger and unwind main's lock."""
+    clock, sleeps, playback, logs = recording_harness
+    transcript = state / "transcript.jsonl"
+    transcript.write_text(_assistant("🔊 deferred reply") + "\n")
+    _write_config(state, monkeypatch, eager=True)
+    speak.append_ledger([speak.seed_marker(str(transcript))])
+    monkeypatch.setattr(speak, "_get", lambda *args: None)
+    response = io.BytesIO()
+    drained = threading.Event()
+    if source_open:
+        live = [False]
+        monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: live[0])
+        monkeypatch.setattr(speak, "_get", lambda *args: b'{"streaming":true}')
+        monkeypatch.setattr(speak, "_open_stream", lambda *args: response)
+        def source():
+            live[0] = True
+            yield WAV_A
+            yield WAV_B
+            drained.set()
+        monkeypatch.setattr(speak, "stream_source", lambda resp: source())
+        def advance(seconds):
+            assert drained.wait(timeout=2), "open source did not drain"
+            sleeps.append(seconds)
+            clock.advance(seconds)
+        monkeypatch.setattr(speak.time, "sleep", advance)
+    synthesized = []
+    monkeypatch.setattr(speak, "synthesize", lambda *args: synthesized.append(args) or WAV_A)
+    if exit_kind == "deadline":
+        monkeypatch.setattr(speak, "HOOK_BUDGET_S", limit)
+    if exit_kind == "takeover":
+        def sleep(seconds):
+            if source_open:
+                assert drained.wait(timeout=2), "source did not drain before takeover"
+            sleeps.append(seconds)
+            clock.advance(seconds)
+            if clock() >= limit:
+                speak._on_sigterm(signal.SIGTERM, None)
+        monkeypatch.setattr(speak.time, "sleep", sleep)
+        monkeypatch.setattr(speak.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
+    monkeypatch.setattr(speak.sys, "stdin", io.StringIO(json.dumps({"transcript_path": str(transcript), "hook_event_name": "PostToolUse"})))
+    if exit_kind == "takeover":
+        with pytest.raises(SystemExit):
+            speak.main()
+    else:
+        assert speak.main() == 0
+    assert clock() == limit
+    assert playback == synthesized == []
+    if source_open:
+        assert response.closed
+    if reason:
+        assert logs.count(reason) == 1
+    assert [line for line in logs if "waiting to speak" in line] == [
+        f"recording live — waiting to speak ({n}s)" for n in range(10, int(limit), 10)
+    ]
+    assert all(seconds == 0.25 for seconds in sleeps[:-1])
+    ledger = (state / "spoken.ledger").read_text()
+    assert ledger
+    lock = speak.acquire_lock()
+    assert lock is not None
+    speak.release_lock(lock)
+    assert not (state / "playing.pid").exists()
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: False)
+    monkeypatch.setattr(speak.sys, "stdin", io.StringIO(json.dumps({"transcript_path": str(transcript), "hook_event_name": "PostToolUse"})))
+    assert speak.main() == 0
+    assert playback == synthesized == []
+    assert (state / "spoken.ledger").read_text() == ledger
+
+
+@pytest.mark.parametrize("terminal,release,expected", [
+    ("end", 1, [WAV_A, WAV_B]), ("error", 1, [WAV_A, WAV_B]),
+    ("end", 100, []), ("error", 100, []),
+])
+def test_recording_open_source_drains_in_order_or_discards_whole_buffer(state, monkeypatch, recording_harness, terminal, release, expected):
+    """L2: catch pausing the source, losing buffered chunks, or playing after expiry."""
+    clock, sleeps, playback, logs = recording_harness
+    drained = threading.Event()
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: clock() < release)
+
+    def source():
+        yield WAV_A
+        yield WAV_B
+        drained.set()
+        if terminal == "error":
+            raise OSError("terminal source error")
+
+    def sleep(seconds):
+        assert drained.wait(timeout=2), "source did not drain during the hold"
+        assert playback == []
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    monkeypatch.setattr(speak.time, "sleep", sleep)
+    result = speak._play_stream(source(), speak.resolve_settings({}, "Linux"), 0)
+    assert [audio for _, audio in playback] == expected
+    assert result[0] == len(expected)
+    assert all(at >= release for at, _ in playback)
+    if terminal == "error" and expected:
+        assert any("terminal source error" in line for line in logs)
+    assert not speak._live["files"]
+
+
+def test_recording_rechecks_after_previous_player_finishes(state, monkeypatch, recording_harness):
+    """L2: catch a player wait opening a recording after the next chunk was pulled."""
+    clock, sleeps, playback, logs = recording_harness
+    live = [False]
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: live[0] and clock() < 1)
+
+    class Player(FakePlayerProcess):
+        def wait(self):
+            live[0] = True
+            return super().wait()
+
+    def player(argv, **kwargs):
+        playback.append((clock(), Path(argv[-1]).read_bytes()))
+        return Player(clock, 0)
+
+    monkeypatch.setattr(speak.subprocess, "Popen", player)
+    result = speak._play_stream(iter([WAV_A, WAV_B]), speak.resolve_settings({}, "Linux"), 0)
+    assert playback == [(0, WAV_A), (1, WAV_B)]
+    assert result[0] == 2
+    assert sleeps == [0.25] * 4
