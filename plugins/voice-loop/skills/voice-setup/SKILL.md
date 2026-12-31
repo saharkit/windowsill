@@ -225,7 +225,8 @@ was not measured:
   *fallback*, not the only way in.
 - **ElevenLabs Scribe** — **not sent**; Scribe was measured to handle mixed speech correctly without
   it, so do not promise an effect (the key is simply ignored on this backend).
-- **Deepgram** — **not sent**; keyterm prompting is model-specific and is not wired here.
+- **Deepgram** — each comma-separated term of `stt.prompt` is sent as a `keyterm` query parameter
+  on the batch Deepgram STT request; support is model-specific (nova-3 honours it).
 
 Keep it optional: an empty answer writes nothing (the key stays absent). Truncation to the OpenAI
 API's token cap is automatic — do not ask the user to count. Say in one line that the list lives in

@@ -38,14 +38,14 @@ bare `whisper-1 ru` wrote *"… Sighted, 16-bit, Little, Indian."*; primed with 
 it wrote *"… signed, 16-bit, little endian."* — **exact**. The priming even generalises: it recovered
 *signed* verbatim though that word was not in the prompt list.
 
-One key reaches two paths, and no provider gets a promise that was not measured:
+One key reaches these paths, and no provider gets a promise that was not measured:
 
 | path | `stt.prompt` | how |
 |---|---|---|
 | `openai` (STT) | ✅ sent as the API's `prompt` field | the measured win above; truncated to a conservative token-safe budget (see below) |
 | `local` / `lan` (whisper) | ✅ sent per request as faster-whisper's `initial_prompt` | the `?prompt=` query parameter **wins over** the server-wide `VOICE_LOOP_STT_HINT`, so a local user sets it in `config.json` rather than hand-editing the server's systemd unit |
 | `elevenlabs` (Scribe) | — not sent, **not needed** | measured: Scribe transcribed *"Signed sixteen bit little endian"* correctly with no lever at all |
-| `deepgram` (STT) | — not sent | Deepgram's keyterm prompting is model-specific and is **not wired here**; do not assume it |
+| `deepgram` (STT) | ✅ each comma-separated term is sent as a `keyterm` query parameter on the batch Deepgram STT request | nova-3 honours `keyterm`; an operator on `stt.model: "nova-2"` gets no priming |
 
 The OpenAI API caps `prompt` at 224 tokens; the plugin truncates to a conservative character budget
 on a term boundary (see `truncate_stt_prompt` in [`scripts/providers.py`](scripts/providers.py)) so
