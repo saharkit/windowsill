@@ -7,6 +7,7 @@ filesystem and process boundary rather than a second implementation of its file 
 import hashlib
 import json
 import os
+import select
 import subprocess
 from pathlib import Path
 
@@ -31,6 +32,7 @@ def run_helper(tmp_path: Path, *args: str, extra_env: dict[str, str] | None = No
         capture_output=True,
         text=True,
         check=False,
+        timeout=10,
     )
 
 
@@ -42,6 +44,67 @@ def settings_path(tmp_path: Path) -> Path:
 
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_rewrite_preserves_indentation_and_trailing_newline(tmp_path):
+    """L2 GAP: catches replacing tabs and an absent final newline with fixed formatting."""
+    path = settings_path(tmp_path)
+    path.write_bytes(b'{\n\t"hooks": {}\n}')
+    result = run_helper(tmp_path, "set", STATUS_PATH)
+    assert result.returncode == 0, result.stderr
+    expected = {"hooks": {}, "statusLine": {"type": "command", "command": f"node {STATUS_PATH}"}}
+    assert path.read_bytes() == json.dumps(expected, indent="\t").encode()
+
+
+def test_symlink_rewrite_edits_target_and_keeps_link(tmp_path):
+    """L2 GAP: catches atomic rename replacing the settings symlink instead of its target."""
+    path = settings_path(tmp_path)
+    target = tmp_path / "elsewhere/settings.json"
+    target.parent.mkdir()
+    target.write_text('{"hooks": {}}\n')
+    path.symlink_to(target)
+    result = run_helper(tmp_path, "set", STATUS_PATH)
+    assert result.returncode == 0, result.stderr
+    assert path.is_symlink()
+    assert json.loads(target.read_text())["statusLine"]["command"] == f"node {STATUS_PATH}"
+    assert not list(target.parent.glob(".settings.json.tmp-*"))
+
+
+def test_concurrent_invocation_refuses_without_backup(tmp_path):
+    """L6 GAP: catches a competing real process overwriting settings or making a loser backup."""
+    path = settings_path(tmp_path)
+    path.write_text('{"hooks": {}}\n')
+    preload = tmp_path / "hold-lock.cjs"
+    preload.write_text(
+        "const fs=require('node:fs'); const open=fs.openSync; "
+        "fs.openSync=function(p,...args){const fd=open.call(this,p,...args); "
+        "if(String(p).endsWith('.lock')){fs.writeSync(1,'ready\\n'); "
+        "fs.readSync(0,Buffer.alloc(1),0,1,null);} return fd;};"
+    )
+    env = {"HOME": str(path.parent.parent), "PATH": os.environ["PATH"],
+           "NODE_OPTIONS": f"--require={preload}"}
+    winner = subprocess.Popen(
+        ["node", str(HELPER), "set", STATUS_PATH], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        ready, _, _ = select.select([winner.stdout], [], [], 10)
+        assert ready, "winner did not acquire the settings lock"
+        assert os.read(winner.stdout.fileno(), 6) == b"ready\n"
+        loser = run_helper(tmp_path, "remove")
+        assert loser.returncode != 0
+        assert "is being edited by another process" in loser.stderr
+        assert loser.stdout == ""
+        assert not list(path.parent.glob("settings.json.bak.*"))
+        _, stderr = winner.communicate(input=b"x", timeout=10)
+        assert winner.returncode == 0, stderr
+        assert json.loads(path.read_text())["statusLine"]["command"] == f"node {STATUS_PATH}"
+        assert len(list(path.parent.glob("settings.json.bak.*"))) == 1
+        assert not path.with_suffix(".json.lock").exists()
+    finally:
+        if winner.poll() is None:
+            winner.kill()
+        winner.communicate(timeout=10)
 
 
 def test_set_and_remove_change_only_status_line(tmp_path):
