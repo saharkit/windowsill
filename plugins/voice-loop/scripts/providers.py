@@ -503,7 +503,7 @@ def _elevenlabs_stt(entry: SttProvider, s: dict, key: str, wav_bytes: bytes, bou
     agree rather than one of them silently dropping ``stt.language`` (windowsill#93).
 
     An EMPTY ``stt.language`` omits the field, which is how a user asks Scribe to auto-detect."""
-    fields = {"model_id": s["stt_model"]}
+    fields = {"model_id": s["stt_model"], "tag_audio_events": "false"}
     if s["language"]:
         fields["language_code"] = s["language"]
     body = multipart_form(fields, "file", "dictate.wav", wav_bytes, boundary)
