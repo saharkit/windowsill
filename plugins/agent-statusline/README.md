@@ -57,6 +57,14 @@ copied renderer file. Every other settings key is untouched. It does not delete
 the timestamped backups — those are rollback files made when an existing settings file is
 changed, and their retention is the user's decision.
 
+The settings helper preserves the file's indentation and trailing newline style. A symlinked
+`settings.json` stays a symlink; edits atomically replace its resolved target. A dangling
+symlink fails without replacing the link. Backups remain beside `~/.claude/settings.json`.
+Concurrent helper edits to the same target fail with `is being edited by another process`
+before reading or backing up settings. The helper removes its exclusive `<target>.lock`
+file on completion. If it is interrupted and leaves that lock behind, confirm no helper is
+running before deleting the lock and retrying.
+
 ## Degradation
 
 The line is a pure function of the payload — no host state, no clock, no environment reads —
