@@ -25,6 +25,7 @@ import subprocess
 import sys
 import time
 import threading
+import contextlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -6124,6 +6125,12 @@ def test_recording_blocked_socket_is_cancelled_before_lock_release(state, monkey
     class Response:
         fp = SimpleNamespace(raw=SimpleNamespace(_sock=reader))
 
+        def fileno(self):
+            return reader.fileno()
+
+        def read1(self, size):
+            return buffered.read1(size)
+
         def close(self):
             buffered.close()
             closed.append(True)
@@ -6135,21 +6142,22 @@ def test_recording_blocked_socket_is_cancelled_before_lock_release(state, monkey
             return buffered
 
     response = Response()
+    monkeypatch.setattr(speak, "_cancel_socket", lambda sock: None)
     monkeypatch.setattr(speak, "_get", lambda *args: b'{"streaming":true}')
     monkeypatch.setattr(speak, "_open_stream", lambda *args: response)
     monkeypatch.setattr(speak, "_connect_stream_holder", lambda *args: response)
 
-    def audio():
+    def audio(lines):
         live[0] = True
         yield WAV_A
         blocked.set()
         try:
-            assert buffered.read(1) == b""
+            assert list(lines) == []
             raise OSError("cancelled terminal read")
         finally:
             finished.set()
 
-    monkeypatch.setattr(speak, "stream_source", lambda response: audio())
+    monkeypatch.setattr(speak, "stream_source", lambda response: audio(response))
 
     def sleep(seconds):
         assert blocked.wait(2), "drain did not reach the blocking socket read"
@@ -6188,7 +6196,8 @@ def test_recording_blocked_socket_is_cancelled_before_lock_release(state, monkey
         assert playback == []
         assert (state / "spoken.ledger").read_text() == ledger
     finally:
-        reader.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            reader.shutdown(socket.SHUT_RDWR)
         writer.close()
         buffered.close()
         reader.close()
@@ -6258,3 +6267,51 @@ def test_recording_lazy_source_does_not_synthesize_next_chunk_during_hold(state,
     assert result[0] == 2
     assert calls == [0, 1]
     assert playback == [(1, WAV_A), (1, WAV_A)]
+
+
+def test_recording_reader_in_memory_lines():
+    """Readers without file descriptors retain complete and unterminated lines."""
+    for payload in [b"", b"partial", b"first\nsecond\n"]:
+        reader = speak._CancellableReader(io.BytesIO(payload))
+        assert list(reader) == payload.splitlines(keepends=True)
+        reader.stopped.set()
+        assert list(reader) == []
+
+
+def test_recording_reader_waits_for_readable_bytes(monkeypatch):
+    """Readiness timeouts retry without pulling an idle transport."""
+    source = io.BytesIO(b"reply\n")
+    class Transport:
+        def fileno(self):
+            return 7
+
+        def read(self, size):
+            return source.read(size)
+
+    waits = []
+    def ready(readers, writers, errors, timeout):
+        waits.append(timeout)
+        return (readers if len(waits) > 1 else [], [], [])
+
+    monkeypatch.setattr(speak.select, "select", ready)
+    reader = speak._CancellableReader(Transport())
+    assert list(reader) == [b"reply\n"]
+    assert waits == [speak.RECORDING_HOLD_POLL] * 8
+
+
+def test_recording_reader_invalid_descriptor():
+    """Closed descriptor adapters fall back to their in-memory reader."""
+    class Transport(io.BytesIO):
+        def fileno(self):
+            return -1
+
+    assert list(speak._CancellableReader(Transport(b"reply"))) == [b"reply"]
+
+
+
+def test_recording_reader_iterable_adapter_cancellation():
+    """Iterable-only adapters remain usable and stop without another pull."""
+    reader = speak._CancellableReader(iter([b"reply\n", b"later\n"]))
+    assert next(reader) == b"reply\n"
+    reader.stopped.set()
+    assert list(reader) == []

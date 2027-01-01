@@ -167,6 +167,7 @@ import json
 import os
 import platform
 import queue
+import select
 import threading
 import re
 import shlex
@@ -1646,6 +1647,9 @@ def _on_sigterm(signum, frame):  # noqa: ARG001 — signal-handler signature
         except (ProcessLookupError, PermissionError):
             pass
     _live.get("cancel", lambda: None)()
+    worker = _live.get("drain")
+    if worker is not None:
+        worker.join(timeout=max(0, _live.get("drain_deadline", time.monotonic()) - time.monotonic()))
     stream = _live.get("stream")
     if stream is not None:
         try:
@@ -1658,6 +1662,50 @@ def _on_sigterm(signum, frame):  # noqa: ARG001 — signal-handler signature
         except OSError:
             pass
     os._exit(0)
+
+
+class _CancellableReader:
+    """Read transport lines while observing cancellation between bounded waits."""
+
+    def __init__(self, source):
+        """Initialize the reader.
+
+        Args:
+            source: Binary transport reader.
+        """
+        self.source = source
+        self.stopped = threading.Event()
+        self.lines = iter(source) if not hasattr(source, "read") and not hasattr(source, "read1") else None
+        try:
+            self.fd = source.fileno()
+            if self.fd < 0:
+                self.fd = None
+        except (AttributeError, OSError, ValueError):
+            self.fd = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.lines is not None:
+            if self.stopped.is_set():
+                raise StopIteration
+            return next(self.lines)
+        line = bytearray()
+        while not self.stopped.is_set():
+            if self.fd is not None:
+                ready, _, _ = select.select([self.fd], [], [], RECORDING_HOLD_POLL)
+                if not ready:
+                    continue
+            part = self.source.read1(1) if hasattr(self.source, "read1") else self.source.read(1)
+            if not part:
+                break
+            line.extend(part)
+            if part == b"\n":
+                break
+        if self.stopped.is_set() or not line:
+            raise StopIteration
+        return bytes(line)
 
 
 def _cancel_socket(sock):
@@ -1674,6 +1722,7 @@ def _close_stream_after_drain(stream):
     if worker is None or not worker.is_alive():
         stream.close()
     _live.pop("drain", None)
+    _live.pop("drain_deadline", None)
 
 
 def _synthesized_audio(chunks: list[str], s: dict, key: str):
@@ -1761,6 +1810,7 @@ def _drain_recording_audio(source, pending, stopped):
 def _recording_gated_audio(audio_iter, hold, before_play, *, source_open=True, cancel=lambda: None):
     """Drain an open source during recording holds and release audio in order."""
     source = iter(audio_iter)
+    _live["drain_deadline"] = hold.deadline
     pending = None
     stopped = threading.Event()
     worker = None
@@ -2000,11 +2050,12 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             return False
         conn = _connect_stream_holder(text, s)
         if conn is not None:
-            cancel = lambda: _cancel_socket(conn)
+            reader = _CancellableReader(conn.makefile("rb"))
+            cancel = lambda: (reader.stopped.set(), _cancel_socket(conn))
             _live["cancel"] = cancel
             _live["stream"] = conn
             try:
-                source = stream_source(conn.makefile("rb"))
+                source = stream_source(reader)
                 if source is not None:
                     result = _play_stream(source, s, t0, hold=hold, source_open=True, cancel=cancel)
                     via = "stream-cloud"
@@ -2032,13 +2083,14 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             resp = _open_stream(endpoint, payload, s["timeout"])
             if resp is not None:
                 sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-                cancel = lambda: _cancel_socket(sock)
+                reader = _CancellableReader(resp)
+                cancel = lambda: (reader.stopped.set(), _cancel_socket(sock))
                 _live["cancel"] = cancel
                 _live["stream"] = resp
                 try:
                     # stream_source pulls the first chunk eagerly: the whole first synthesis
                     # is waited out HERE, which is exactly why _play_stream measures from t0.
-                    source = stream_source(resp)
+                    source = stream_source(reader)
                     if source is not None:
                         result = _play_stream(source, s, t0, hold=hold, source_open=True, cancel=cancel)
                         via = "stream"
