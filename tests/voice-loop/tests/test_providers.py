@@ -236,6 +236,19 @@ def test_the_deepgram_stt_request_is_a_raw_wav_body_with_query_parameters():
     assert request.content_type == "audio/wav"
 
 
+def test_the_deepgram_stt_prompt_is_sent_as_repeated_keyterms():
+    """L2: catch dropped prompts, unsplit terms, and untrimmed comma-separated terms."""
+    entry = providers.STT_PROVIDERS["deepgram"]
+    request = entry.request(
+        {"stt_model": "nova-3", "language": "ru", "stt_prompt": "Sol, Luna"},
+        "dg-secret", b"RIFFfakewav", "BOUND",
+    )
+    assert request.url == (
+        "https://api.deepgram.com/v1/listen?model=nova-3"
+        "&language=ru&smart_format=true&keyterm=Sol&keyterm=Luna"
+    )
+
+
 def test_the_deepgram_entry_carries_turkish_to_the_cloud_provider():
     """L2 GAP: deleting this language-axis assertion would let Turkish fall back to auto-detect or
     another language while the provider request still looked structurally valid."""

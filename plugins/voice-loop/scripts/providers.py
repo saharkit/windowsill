@@ -523,7 +523,13 @@ def _deepgram_stt(entry: SttProvider, s: dict, key: str, wav_bytes: bytes, bound
     ``boundary`` is unused here on purpose: it is part of the caller's contract, not of every
     provider's encoding, and that asymmetry is exactly what a registry is for."""
     query = urllib.parse.urlencode(
-        {"model": s["stt_model"], "language": s["language"], "smart_format": "true"}
+        {
+            "model": s["stt_model"],
+            "language": s["language"],
+            "smart_format": "true",
+            "keyterm": [term.strip() for term in s.get("stt_prompt", "").split(",") if term.strip()],
+        },
+        doseq=True,
     )
     return SttRequest(
         f"{entry.endpoint(s)}/v1/listen?{query}",
