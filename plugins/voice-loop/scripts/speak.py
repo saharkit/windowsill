@@ -1645,10 +1645,11 @@ def _on_sigterm(signum, frame):  # noqa: ARG001 — signal-handler signature
             _kill_process_group(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
             pass
+    _live.get("cancel", lambda: None)()
     stream = _live.get("stream")
     if stream is not None:
         try:
-            stream.close()
+            _close_stream_after_drain(stream)
         except OSError:
             pass
     for path in list(_live["files"]):
@@ -1657,6 +1658,22 @@ def _on_sigterm(signum, frame):  # noqa: ARG001 — signal-handler signature
         except OSError:
             pass
     os._exit(0)
+
+
+def _cancel_socket(sock):
+    """Interrupt a transport read before closing its buffered reader."""
+    try:
+        getattr(sock, "shutdown", lambda how: None)(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _close_stream_after_drain(stream):
+    """Close only when no abandoned worker holds the buffered reader lock."""
+    worker = _live.get("drain")
+    if worker is None or not worker.is_alive():
+        stream.close()
+    _live.pop("drain", None)
 
 
 def _synthesized_audio(chunks: list[str], s: dict, key: str):
@@ -1741,27 +1758,37 @@ def _drain_recording_audio(source, pending, stopped):
         pending.put(None)
 
 
-def _recording_gated_audio(audio_iter, hold, before_play):
+def _recording_gated_audio(audio_iter, hold, before_play, *, source_open=True, cancel=lambda: None):
     """Drain an open source during recording holds and release audio in order."""
     source = iter(audio_iter)
     pending = None
     stopped = threading.Event()
+    worker = None
+    exhausted = False
 
     try:
         while True:
             if pending is None and hold.live():
-                pending = queue.Queue()
-                threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True).start()
+                if not source_open:
+                    if not hold.wait():
+                        return
+                else:
+                    pending = queue.Queue()
+                    worker = threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True)
+                    _live["drain"] = worker
+                    worker.start()
             if pending is None:
                 try:
                     chunk = next(source)
                 except StopIteration:
                     return
                 before_play()
-                if hold.live():
+                if hold.live() and source_open:
                     pending = queue.Queue()
                     pending.put(chunk)
-                    threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True).start()
+                    worker = threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True)
+                    _live["drain"] = worker
+                    worker.start()
             if pending is not None:
                 if not hold.wait():
                     return
@@ -1771,12 +1798,18 @@ def _recording_gated_audio(audio_iter, hold, before_play):
                     continue
                 before_play()
                 if chunk is None:
+                    exhausted = True
                     return
             if not hold.wait():
                 return
             yield chunk
     finally:
-        stopped.set()
+        if not exhausted and worker is not None and worker.is_alive():
+            cancel()
+            stopped.set()
+            worker.join(timeout=max(0, hold.deadline - time.monotonic()))
+        else:
+            stopped.set()
         if pending is not None:
             while True:
                 try:
@@ -1785,7 +1818,7 @@ def _recording_gated_audio(audio_iter, hold, before_play):
                     break
 
 
-def _play_stream(audio_iter, s: dict, t0: float, *, hold=None) -> tuple[int, int, int, int | None]:
+def _play_stream(audio_iter, s: dict, t0: float, *, hold=None, source_open=True, cancel=lambda: None) -> tuple[int, int, int, int | None]:
     """Produce chunk N+1 while chunk N plays. The source is ANY iterator of playable audio bytes —
     locally-synthesized sentence chunks and decoded SSE chunks enter the same queue. One player
     subprocess per chunk; the next Popen is issued the moment the previous .wait() returns, so the
@@ -1843,7 +1876,7 @@ def _play_stream(audio_iter, s: dict, t0: float, *, hold=None) -> tuple[int, int
             proc_wav = None
 
     try:
-        for audio in _recording_gated_audio(audio_iter, hold, reap):
+        for audio in _recording_gated_audio(audio_iter, hold, reap, source_open=source_open, cancel=cancel):
             fd, wav = tempfile.mkstemp(prefix="voice-loop-speak-")
             with os.fdopen(fd, "wb") as fh:
                 fh.write(audio)
@@ -1900,6 +1933,7 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
     if not hold.wait():
         return False
     if s["command"]:
+        # Only shlex.split separates the top hold from this source open; no second gate is needed.
         # tts.command: speak locally without any server (e.g. "say -v Milena" on macOS, or a
         # piper pipeline). The command receives the text on stdin and produces the sound itself
         # — synthesis and playback are one opaque step, so there is nothing to pipeline: the
@@ -1962,21 +1996,26 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
         # verbatim. A holder that could not be readied falls through to the blob path below; one
         # that DEGRADED the line (quota/auth, a mid-line hang-up) is flagged so the blob fallback
         # speaks the LOCAL voice rather than re-hit the cloud — never silence.
+        if not hold.wait():
+            return False
         conn = _connect_stream_holder(text, s)
         if conn is not None:
+            cancel = lambda: _cancel_socket(conn)
+            _live["cancel"] = cancel
             _live["stream"] = conn
             try:
                 source = stream_source(conn.makefile("rb"))
                 if source is not None:
-                    result = _play_stream(source, s, t0, hold=hold)
+                    result = _play_stream(source, s, t0, hold=hold, source_open=True, cancel=cancel)
                     via = "stream-cloud"
                 else:
                     cloud_stream_degraded = True
                     log("cloud stream degraded before the first chunk — falling back to the local voice")
             finally:
+                _live.pop("cancel", None)
                 _live["stream"] = None
                 try:
-                    conn.close()
+                    _close_stream_after_drain(conn)
                 except OSError:
                     pass
     if result is None and s["backend"] != "cloud":
@@ -1988,25 +2027,33 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             payload = {
                 k: v for k, v in (("text", text), ("speaker", s["speaker"]), ("language", s["language"])) if v
             }
+            if not hold.wait():
+                return False
             resp = _open_stream(endpoint, payload, s["timeout"])
             if resp is not None:
+                sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                cancel = lambda: _cancel_socket(sock)
+                _live["cancel"] = cancel
                 _live["stream"] = resp
                 try:
                     # stream_source pulls the first chunk eagerly: the whole first synthesis
                     # is waited out HERE, which is exactly why _play_stream measures from t0.
                     source = stream_source(resp)
                     if source is not None:
-                        result = _play_stream(source, s, t0, hold=hold)
+                        result = _play_stream(source, s, t0, hold=hold, source_open=True, cancel=cancel)
                         via = "stream"
                     else:
                         log("stream died before its first chunk — falling back to /tts")
                 finally:
+                    _live.pop("cancel", None)
                     _live["stream"] = None
                     try:
-                        resp.close()
+                        _close_stream_after_drain(resp)
                     except OSError:
                         pass
     if result is None:
+        if not hold.wait():
+            return False
         if cloud_stream_degraded:
             # The held socket degraded this line — often quota/auth, which the cloud BATCH path
             # would hit too. Speak the line on the LOCAL server instead: the cloud's loss is the
@@ -2014,11 +2061,11 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             # took the turn above and never reached here.
             local = dict(s)
             local["backend"] = "lan"
-            result = _play_stream(_synthesized_audio(chunk_sentences(text), local, ""), s, t0, hold=hold)
+            result = _play_stream(_synthesized_audio(chunk_sentences(text), local, ""), s, t0, hold=hold, source_open=False)
             via = "stream-cloud-degraded"
         else:
             # blob path: the client does the sentence chunking (older server, cloud, or fallback)
-            result = _play_stream(_synthesized_audio(chunk_sentences(text), s, key), s, t0, hold=hold)
+            result = _play_stream(_synthesized_audio(chunk_sentences(text), s, key), s, t0, hold=hold, source_open=False)
     played, total_bytes, first_ms, rc = result
     total_ms = int((time.monotonic() - t0) * 1000)
     if played:

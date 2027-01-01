@@ -579,11 +579,14 @@ untouched; the repository-side fix is a `.gitattributes` with `*.sh text eol=lf`
 
 ### Recording deferral
 
-Speech yields to `dictate.pid` before opening any audio source and before each player spawn.
+Speech rechecks `dictate.pid` immediately before each audio-source open (including after the
+health probe) and before each player spawn. Lazy blob sources wait before their first pull.
 Incomplete claims receive the shared five-second grace; parseable PIDs use the shared liveness
 probe without signalling the recorder. The microphone remains available throughout. An open
 source drains into an ordered buffer during the hold. The earlier of 45 seconds and the hook
-deadline drops that buffer; takeover exits through the existing signal cleanup. The spoken
+deadline drops that buffer; takeover exits through the existing signal cleanup. Transport
+shutdown interrupts blocked reads before buffered close; worker joins use the remaining hook
+budget, and an abandoned reader never delays lock release. The spoken
 ledger remains claimed on all three exits.
 
 The recording-deferral harness cases capture source opening, playback, transcript, ledger and logs
