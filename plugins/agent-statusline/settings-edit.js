@@ -27,10 +27,10 @@ function backupPath() {
   }
 }
 
-function makeTemp(content) {
+function makeTemp(content, directory) {
   for (let attempt = 0; attempt < MAX_TEMP_ATTEMPTS; attempt += 1) {
     const suffix = crypto.randomBytes(16).toString('hex');
-    const tempPath = path.join(SETTINGS_DIR, `.settings.json.tmp-${process.pid}-${suffix}`);
+    const tempPath = path.join(directory, `.settings.json.tmp-${process.pid}-${suffix}`);
     let fd;
     try {
       fd = fs.openSync(tempPath, 'wx');
@@ -52,11 +52,14 @@ function makeTemp(content) {
   throw new Error(`temporary file collision exhaustion after ${MAX_TEMP_ATTEMPTS} attempts`);
 }
 
-function writeSettings(value) {
-  const content = `${JSON.stringify(value, null, 2)}\n`;
-  const temp = makeTemp(content);
+function writeSettings(value, original, destination) {
+  const indent = original === null ? '  ' : (original.match(/\n([\t ]+)"/) || [null, ''])[1];
+  const trailing = original === null ? '\n' : (original.match(/\s*$/) || [''])[0];
+  const newline = original !== null && original.includes('\r\n') ? '\r\n' : '\n';
+  const content = JSON.stringify(value, null, indent).replace(/\n/g, newline) + trailing;
+  const temp = makeTemp(content, path.dirname(destination));
   try {
-    fs.renameSync(temp.path, SETTINGS_PATH);
+    fs.renameSync(temp.path, destination);
   } catch (error) {
     try { fs.unlinkSync(temp.path); } catch (_) { /* only our temp is ours to remove */ }
     throw error;
@@ -74,9 +77,34 @@ function main() {
     throw new Error('set requires an absolute renderer path');
   }
 
+  let destination = SETTINGS_PATH;
+  let entry;
+  try {
+    entry = fs.lstatSync(SETTINGS_PATH);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (entry && entry.isSymbolicLink()) destination = fs.realpathSync(SETTINGS_PATH);
+  const lockPath = `${destination}.lock`;
+  let lock;
+  try {
+    lock = fs.openSync(lockPath, 'wx', 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('settings.json is being edited by another process');
+    throw error;
+  }
+  try {
+    editSettings(command, args[1], destination);
+  } finally {
+    fs.closeSync(lock);
+    fs.unlinkSync(lockPath);
+  }
+}
+
+function editSettings(command, renderer, destination) {
   let original;
   try {
-    original = fs.readFileSync(SETTINGS_PATH, 'utf8');
+    original = fs.readFileSync(destination, 'utf8');
   } catch (error) {
     if (error.code === 'ENOENT') original = null;
     else throw error;
@@ -114,11 +142,11 @@ function main() {
   }
 
   if (command === 'set') {
-    settings.statusLine = { type: 'command', command: `node ${args[1]}` };
-    writeSettings(settings);
+    settings.statusLine = { type: 'command', command: `node ${renderer}` };
+    writeSettings(settings, original, destination);
   } else if (Object.prototype.hasOwnProperty.call(settings, 'statusLine')) {
     delete settings.statusLine;
-    writeSettings(settings);
+    writeSettings(settings, original, destination);
   }
 }
 
