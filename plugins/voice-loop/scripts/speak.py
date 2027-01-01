@@ -162,6 +162,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import http.client
+import functools
 import itertools
 import json
 import os
@@ -1020,7 +1022,7 @@ def stream_source(lines):
     return itertools.chain([first], audio)
 
 
-def _open_stream(endpoint: str, payload: dict, timeout: float):
+def _open_stream(endpoint: str, payload: dict, timeout: float, stopped=None):
     """POST /tts/stream and return the live response (iterable line by line), or None on any
     failure before the response starts — HTTP errors are the pre-synthesis JSON refusals."""
     request = urllib.request.Request(
@@ -1029,7 +1031,8 @@ def _open_stream(endpoint: str, payload: dict, timeout: float):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    stopped = threading.Event() if stopped is None else stopped
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _CancellableHTTPHandler(stopped))
     try:
         return opener.open(request, timeout=timeout)
     except urllib.error.HTTPError as err:
@@ -1664,24 +1667,109 @@ def _on_sigterm(signum, frame):  # noqa: ARG001 — signal-handler signature
     os._exit(0)
 
 
-class _CancellableReader:
-    """Read transport lines while observing cancellation between bounded waits."""
+class _CancellableTransport(io.RawIOBase):
+    """Poll cancellation beneath the buffered protocol reader without owning its socket."""
 
-    def __init__(self, source):
+    def __init__(self, sock, stopped):
+        """Initialize the raw transport.
+
+        Args:
+            sock: Connected socket owned by the caller.
+            stopped: Cancellation event.
+        """
+        super().__init__()
+        self._sock = sock
+        self.stopped = stopped
+        self._socket_io = sock.makefile("rb", buffering=0) if hasattr(sock, "makefile") else None
+
+    def close(self):
+        """Release the makefile reference while leaving socket ownership with the caller."""
+        if self._socket_io is not None:
+            self._socket_io.close()
+        super().close()
+
+    def readable(self):
+        """Return whether the transport supports reads."""
+        return True
+
+    def readinto(self, buf):
+        """Receive one bounded block, or EOF on cancellation.
+
+        Args:
+            buf: Writable destination buffer.
+
+        Returns:
+            Number of bytes received.
+        """
+        while not self.stopped.is_set():
+            ready, _, _ = select.select([self._sock], [], [], RECORDING_HOLD_POLL)
+            if ready:
+                return self._sock.recv_into(buf)
+        return 0
+
+
+class _CancellableHTTPResponse(http.client.HTTPResponse):
+    """Install cancellation below buffering before HTTP headers are parsed."""
+
+    def __init__(self, sock, *args, stopped, **kwargs):
+        """Initialize the response with a cancellation-aware raw reader.
+
+        Args:
+            sock: Socket owned by the HTTP connection.
+            *args: HTTP response arguments.
+            stopped: Cancellation event.
+            **kwargs: HTTP response options.
+        """
+        super().__init__(sock, *args, **kwargs)
+        buffered = io.BufferedReader(_CancellableTransport(sock, stopped))
+        self.fp.close()
+        self.fp = buffered
+
+
+class _CancellableHTTPHandler(urllib.request.HTTPHandler):
+    """Construct HTTP connections with cancellation-aware response buffering."""
+
+    def __init__(self, stopped):
+        """Initialize the handler.
+
+        Args:
+            stopped: Cancellation event.
+        """
+        super().__init__()
+        self.stopped = stopped
+
+    def http_open(self, request):
+        """Open a request using the cancellable HTTP response.
+
+        Args:
+            request: HTTP request.
+
+        Returns:
+            Live HTTP response.
+        """
+        def connection(*args, **kwargs):
+            conn = http.client.HTTPConnection(*args, **kwargs)
+            conn.response_class = functools.partial(_CancellableHTTPResponse, stopped=self.stopped)
+            return conn
+
+        return self.do_open(connection, request)
+
+
+class _CancellableReader:
+    """Split bulk buffered reads into lines without polling above buffering."""
+
+    def __init__(self, source, stopped=None):
         """Initialize the reader.
 
         Args:
             source: Binary transport reader.
+            stopped: Optional shared cancellation event.
         """
         self.source = source
-        self.stopped = threading.Event()
+        self.stopped = threading.Event() if stopped is None else stopped
         self.lines = iter(source) if not hasattr(source, "read") and not hasattr(source, "read1") else None
-        try:
-            self.fd = source.fileno()
-            if self.fd < 0:
-                self.fd = None
-        except (AttributeError, OSError, ValueError):
-            self.fd = None
+        self.carry = bytearray()
+        self.ended = False
 
     def __iter__(self):
         return self
@@ -1691,21 +1779,25 @@ class _CancellableReader:
             if self.stopped.is_set():
                 raise StopIteration
             return next(self.lines)
-        line = bytearray()
         while not self.stopped.is_set():
-            if self.fd is not None:
-                ready, _, _ = select.select([self.fd], [], [], RECORDING_HOLD_POLL)
-                if not ready:
-                    continue
-            part = self.source.read1(1) if hasattr(self.source, "read1") else self.source.read(1)
-            if not part:
-                break
-            line.extend(part)
-            if part == b"\n":
-                break
-        if self.stopped.is_set() or not line:
-            raise StopIteration
-        return bytes(line)
+            end = self.carry.find(b"\n") + 1
+            if end or self.ended:
+                if not self.carry:
+                    raise StopIteration
+                end = end or len(self.carry)
+                line = bytes(self.carry[:end])
+                del self.carry[:end]
+                return line
+            try:
+                part = self.source.read1(io.DEFAULT_BUFFER_SIZE) if hasattr(self.source, "read1") else self.source.read(io.DEFAULT_BUFFER_SIZE)
+            except http.client.IncompleteRead as err:
+                self.carry.extend(err.partial)
+                self.ended = True
+                log(f"audio source failed: {err}")
+                continue
+            self.ended = not part
+            self.carry.extend(part)
+        raise StopIteration
 
 
 def _cancel_socket(sock):
@@ -2050,7 +2142,9 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             return False
         conn = _connect_stream_holder(text, s)
         if conn is not None:
-            reader = _CancellableReader(conn.makefile("rb"))
+            stopped = threading.Event()
+            buffered = io.BufferedReader(_CancellableTransport(conn, stopped)) if hasattr(conn, "recv_into") else conn.makefile("rb")
+            reader = _CancellableReader(buffered, stopped)
             cancel = lambda: (reader.stopped.set(), _cancel_socket(conn))
             _live["cancel"] = cancel
             _live["stream"] = conn
@@ -2080,10 +2174,11 @@ def play_text(text: str, s: dict, t0: float, *, extract_ms: int, deadline=None) 
             }
             if not hold.wait():
                 return False
-            resp = _open_stream(endpoint, payload, s["timeout"])
+            stopped = threading.Event()
+            resp = _open_stream(endpoint, payload, s["timeout"], stopped)
             if resp is not None:
                 sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-                reader = _CancellableReader(resp)
+                reader = _CancellableReader(resp, stopped)
                 cancel = lambda: (reader.stopped.set(), _cancel_socket(sock))
                 _live["cancel"] = cancel
                 _live["stream"] = resp

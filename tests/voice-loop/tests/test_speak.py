@@ -841,7 +841,7 @@ def _run_hook_on_a_driven_clock(state, monkeypatch, *, streaming: bool):
         clock.advance(HEALTH_SECONDS)
         return b'{"ok": true, "streaming": true}' if streaming else b'{"ok": true}'
 
-    def slow_open_stream(endpoint, payload, timeout):
+    def slow_open_stream(endpoint, payload, timeout, stopped):
         clock.advance(OPEN_SECONDS)
 
         def sse_lines():
@@ -4424,7 +4424,7 @@ def test_play_text_uses_server_streaming_when_health_says_so(state, monkeypatch)
     def slow_health(url, timeout):
         return b'{"ok": true, "streaming": true}'
 
-    def slow_open(endpoint, payload, timeout):
+    def slow_open(endpoint, payload, timeout, stopped):
         return resp
 
     def fake_popen(argv, **kwargs):
@@ -4449,7 +4449,7 @@ def test_play_text_falls_back_to_blob_when_stream_dies_before_first_chunk(state,
     monkeypatch.setattr(speak.time, "monotonic", clock)
     resp = _OpenStreamResponse(_event("end", {"chunks": 0}))
     monkeypatch.setattr(speak, "_get", lambda url, timeout: b'{"ok": true, "streaming": true}')
-    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t: resp)
+    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t, stopped: resp)
     monkeypatch.setattr(speak, "synthesize", lambda text, s, key: WAV_A)
     monkeypatch.setattr(
         speak.subprocess, "Popen", lambda argv, **kw: FakePlayerProcess(clock, 0.0)
@@ -4467,7 +4467,7 @@ def test_play_text_falls_back_to_blob_when_stream_open_fails(state, monkeypatch)
     clock = FakeClock()
     monkeypatch.setattr(speak.time, "monotonic", clock)
     monkeypatch.setattr(speak, "_get", lambda url, timeout: b'{"ok": true, "streaming": true}')
-    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t: None)
+    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t, stopped: None)
     monkeypatch.setattr(speak, "synthesize", lambda text, s, key: WAV_A)
     monkeypatch.setattr(speak.subprocess, "Popen", lambda argv, **kw: FakePlayerProcess(clock, 0.0))
 
@@ -4516,7 +4516,7 @@ def test_play_text_handles_a_lan_stream_socket_close_error(state, monkeypatch):
             raise OSError("already closed by peer")
 
     monkeypatch.setattr(speak, "_get", lambda url, timeout: b'{"ok": true, "streaming": true}')
-    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t: CloseRaisingResp())
+    monkeypatch.setattr(speak, "_open_stream", lambda e, p, t, stopped: CloseRaisingResp())
     monkeypatch.setattr(speak.subprocess, "Popen", lambda argv, **kw: FakePlayerProcess(clock, 0.0))
 
     s = speak.resolve_settings({"tts": {"endpoint": "http://127.0.0.1:8355"}}, "Linux")
@@ -6104,7 +6104,8 @@ def test_recording_blocked_socket_is_cancelled_before_lock_release(state, monkey
 
     clock, sleeps, playback, logs = recording_harness
     reader, writer = socket.socketpair()
-    buffered = reader.makefile("rb")
+    stopped = threading.Event()
+    buffered = io.BufferedReader(speak._CancellableTransport(reader, stopped))
     blocked, finished = threading.Event(), threading.Event()
     live = [False]
     monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: live[0])
@@ -6142,7 +6143,7 @@ def test_recording_blocked_socket_is_cancelled_before_lock_release(state, monkey
             return buffered
 
     response = Response()
-    monkeypatch.setattr(speak, "_cancel_socket", lambda sock: None)
+    monkeypatch.setattr(speak, "_cancel_socket", lambda sock: stopped.set())
     monkeypatch.setattr(speak, "_get", lambda *args: b'{"streaming":true}')
     monkeypatch.setattr(speak, "_open_stream", lambda *args: response)
     monkeypatch.setattr(speak, "_connect_stream_holder", lambda *args: response)
@@ -6279,24 +6280,24 @@ def test_recording_reader_in_memory_lines():
 
 
 def test_recording_reader_waits_for_readable_bytes(monkeypatch):
-    """Readiness timeouts retry without pulling an idle transport."""
+    """Raw readiness timeouts retry without pulling an idle transport."""
     source = io.BytesIO(b"reply\n")
-    class Transport:
-        def fileno(self):
-            return 7
 
-        def read(self, size):
-            return source.read(size)
+    class Transport:
+        def recv_into(self, buf):
+            return source.readinto(buf)
 
     waits = []
+
     def ready(readers, writers, errors, timeout):
         waits.append(timeout)
         return (readers if len(waits) > 1 else [], [], [])
 
     monkeypatch.setattr(speak.select, "select", ready)
-    reader = speak._CancellableReader(Transport())
+    raw = speak._CancellableTransport(Transport(), threading.Event())
+    reader = speak._CancellableReader(io.BufferedReader(raw))
     assert list(reader) == [b"reply\n"]
-    assert waits == [speak.RECORDING_HOLD_POLL] * 8
+    assert waits == [speak.RECORDING_HOLD_POLL] * 3
 
 
 def test_recording_reader_invalid_descriptor():
@@ -6315,3 +6316,132 @@ def test_recording_reader_iterable_adapter_cancellation():
     assert next(reader) == b"reply\n"
     reader.stopped.set()
     assert list(reader) == []
+
+
+@pytest.mark.timeout(5)
+def test_recording_reader_consumes_prebuffered_http_body(state, monkeypatch, recording_harness):
+    """Real header buffering must not strand a complete reply on an idle keep-alive socket."""
+    import socket
+
+    clock, sleeps, playback, logs = recording_harness
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: False)
+    client, peer = socket.socketpair()
+    stopped = threading.Event()
+    body = b"".join(_chunk(0, WAV_A) + _event("end", {"chunks": 1}))
+    reply = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+             + f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+    peer.sendall(reply)
+    monkeypatch.setattr(speak.http.client.HTTPConnection, "connect", lambda conn: setattr(conn, "sock", client))
+    # A regression must fail without leaving a blocked reader behind.
+    def unblock():
+        stopped.set()
+        speak._cancel_socket(client)
+    watchdog = threading.Timer(2, unblock)
+    watchdog.start()
+    response = None
+    try:
+        response = speak._open_stream("http://127.0.0.1:8355", {"text": "reply"}, 2, stopped)
+        assert isinstance(response, speak._CancellableHTTPResponse)
+        assert speak.select.select([client], [], [], 0)[0] == []
+        source = speak.stream_source(speak._CancellableReader(response, stopped))
+        assert source is not None
+        assert speak._play_stream(source, speak.resolve_settings({}, "Linux"), 0)[0] == 1
+        assert playback == [(0, WAV_A)]
+        assert not stopped.is_set()
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        if response is not None:
+            response.close()
+        client.close()
+        peer.close()
+
+
+@pytest.mark.timeout(5)
+def test_recording_raw_transport_cancels_idle_http_body():
+    """Cancellation ends a real HTTP body read while its peer neither writes nor closes."""
+    import socket
+
+    client, peer = socket.socketpair()
+    stopped = threading.Event()
+    peer.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    response = speak._CancellableHTTPResponse(client, stopped=stopped)
+    response.begin()
+    lines = speak._CancellableReader(response, stopped)
+    finished = threading.Event()
+    received = []
+
+    def consume():
+        try:
+            received.extend(lines)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=consume, daemon=True)
+    worker.start()
+    try:
+        assert not finished.wait(speak.RECORDING_HOLD_POLL / 4)
+        stopped.set()
+        assert finished.wait(speak.RECORDING_HOLD_POLL * 4)
+        worker.join(1)
+        assert received == []
+    finally:
+        stopped.set()
+        speak._cancel_socket(client)
+        worker.join(1)
+        response.close()
+        client.close()
+        peer.close()
+
+
+def test_recording_raw_transport_cancelled_before_select(monkeypatch):
+    """A cancelled raw reader returns EOF without consulting an invalid socket."""
+    stopped = threading.Event()
+    stopped.set()
+    raw = speak._CancellableTransport(None, stopped)
+    assert raw.readable()
+    assert raw.readinto(bytearray(16)) == 0
+
+
+@pytest.mark.parametrize("payload", [b"", b"partial"])
+def test_recording_raw_transport_peer_eof(payload):
+    """Readable zero-byte receives end the adapter and retain any unterminated line."""
+    import socket
+
+    client, peer = socket.socketpair()
+    try:
+        peer.sendall(payload)
+        peer.shutdown(socket.SHUT_WR)
+        with io.BufferedReader(speak._CancellableTransport(client, threading.Event())) as buffered:
+            assert list(speak._CancellableReader(buffered)) == ([payload] if payload else [])
+        assert client.fileno() >= 0
+    finally:
+        client.close()
+        peer.close()
+
+
+def test_recording_reader_truncated_http_body_logs_and_ends(state, monkeypatch):
+    """Truncated framing keeps arrived lines and logs the terminal error without escaping."""
+    logs = []
+    monkeypatch.setattr(speak, "log", logs.append)
+
+    class Truncated:
+        def read1(self, size):
+            raise speak.http.client.IncompleteRead(b"partial\n")
+
+    assert list(speak._CancellableReader(Truncated())) == [b"partial\n"]
+    assert len(logs) == 1
+    assert logs[0].startswith("audio source failed: IncompleteRead")
+
+
+def test_recording_reader_bulk_read_only_source():
+    """Read-only adapters split multiple buffered lines without a descriptor seam."""
+    class Source:
+        def __init__(self):
+            self.data = io.BytesIO(b"first\nsecond\nlast")
+
+        def read(self, size):
+            assert size == io.DEFAULT_BUFFER_SIZE
+            return self.data.read(size)
+
+    assert list(speak._CancellableReader(Source())) == [b"first\n", b"second\n", b"last"]
