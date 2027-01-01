@@ -1725,31 +1725,33 @@ class _RecordingHold:
         return not self.dropped
 
 
+def _drain_recording_audio(source, pending, stopped):
+    """Publish source chunks until stopped, always publishing the terminal sentinel."""
+    try:
+        while not stopped.is_set():
+            try:
+                chunk = next(source)
+            except StopIteration:
+                break
+            if not stopped.is_set():
+                pending.put(chunk)
+    except Exception as err:
+        log(f"audio source failed: {err}")
+    finally:
+        pending.put(None)
+
+
 def _recording_gated_audio(audio_iter, hold, before_play):
     """Drain an open source during recording holds and release audio in order."""
     source = iter(audio_iter)
     pending = None
     stopped = threading.Event()
 
-    def drain():
-        try:
-            while not stopped.is_set():
-                try:
-                    chunk = next(source)
-                except StopIteration:
-                    break
-                if not stopped.is_set():
-                    pending.put(chunk)
-        except Exception as err:
-            log(f"audio source failed: {err}")
-        finally:
-            pending.put(None)
-
     try:
         while True:
             if pending is None and hold.live():
                 pending = queue.Queue()
-                threading.Thread(target=drain, daemon=True).start()
+                threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True).start()
             if pending is None:
                 try:
                     chunk = next(source)
@@ -1759,7 +1761,7 @@ def _recording_gated_audio(audio_iter, hold, before_play):
                 if hold.live():
                     pending = queue.Queue()
                     pending.put(chunk)
-                    threading.Thread(target=drain, daemon=True).start()
+                    threading.Thread(target=_drain_recording_audio, args=(source, pending, stopped), daemon=True).start()
             if pending is not None:
                 if not hold.wait():
                     return

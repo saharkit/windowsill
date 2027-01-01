@@ -5621,6 +5621,8 @@ def test_windows_process_is_live_polls_a_handle_it_could_open():
     (b"broken", 5, False, True), (b"", 5.01, True, False),
     (b"broken", 6, True, False), (b"123", 99, True, True),
     (b"123", 0, False, False),
+    (b"x" * (speak.contracts.MAX_STATE_BYTES + 100), 0, False, True),
+    (b"x" * (speak.contracts.MAX_STATE_BYTES + 100), 5.01, False, False),
 ])
 def test_recording_claim_liveness(state, monkeypatch, claim, age, alive, expected):
     """L2: catch missing claim grace, stale claims, and ignoring PID liveness."""
@@ -5631,6 +5633,34 @@ def test_recording_claim_liveness(state, monkeypatch, claim, age, alive, expecte
     monkeypatch.setattr(speak.contracts.time, "time", lambda: 100)
     monkeypatch.setattr(speak.contracts, "_pid_alive", lambda pid: alive)
     assert speak.contracts.recording_is_live(str(path)) is expected
+
+
+def test_recording_claim_read_is_bounded(state, monkeypatch):
+    """An oversized claim must use only the bounded probe read."""
+    path = state / "dictate.pid"
+    path.write_bytes(b"x" * (speak.contracts.MAX_STATE_BYTES * 2))
+    reads = []
+    real_open = open
+
+    class ClaimFile:
+        def __enter__(self):
+            self.file = real_open(path, "rb")
+            return self
+
+        def __exit__(self, *args):
+            self.file.close()
+
+        def fileno(self):
+            return self.file.fileno()
+
+        def read(self, size):
+            reads.append(size)
+            assert size == speak.contracts.MAX_STATE_BYTES + 1
+            return self.file.read(size)
+
+    monkeypatch.setattr(speak.contracts, "open", lambda *args: ClaimFile(), raising=False)
+    assert speak.contracts.recording_is_live(str(path))
+    assert reads == [speak.contracts.MAX_STATE_BYTES + 1]
 
 
 @pytest.fixture
@@ -5816,3 +5846,146 @@ def test_recording_rechecks_after_previous_player_finishes(state, monkeypatch, r
     assert playback == [(0, WAV_A), (1, WAV_B)]
     assert result[0] == 2
     assert sleeps == [0.25] * 4
+
+
+@pytest.mark.parametrize("deadline", [90, 2])
+def test_recording_hold_drop_is_sticky(state, monkeypatch, recording_harness, deadline):
+    """A dropped firing never probes, sleeps, or logs a second drop on later asks."""
+    clock, sleeps, playback, logs = recording_harness
+    probes = []
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: probes.append(path) or True)
+    hold = speak._RecordingHold(deadline)
+    assert hold.live()
+    clock.advance(min(deadline, speak.RECORDING_HOLD_TIMEOUT))
+    assert not hold.wait()
+    count = len(probes)
+    for _ in range(3):
+        assert hold.live() is True
+        assert hold.wait() is False
+    assert len(probes) == count
+    assert sleeps == []
+    assert len([line for line in logs if "dropping held utterance" in line]) == 1
+
+
+@pytest.mark.parametrize("case", ["stopped", "pulled", "error"])
+def test_recording_drain_stop_and_error_publish_sentinel(monkeypatch, case):
+    """Stopping before or after a pull discards audio and always unblocks the consumer."""
+    stopped = threading.Event()
+    pending = speak.queue.Queue()
+    pulls, logs = [], []
+    monkeypatch.setattr(speak, "log", logs.append)
+
+    def source():
+        pulls.append(True)
+        if case == "error":
+            raise OSError("drain failure")
+        stopped.set()
+        yield WAV_A
+
+    if case == "stopped":
+        stopped.set()
+    speak._drain_recording_audio(iter(source()), pending, stopped)
+    assert pulls == ([] if case == "stopped" else [True])
+    assert pending.get_nowait() is None
+    assert pending.empty()
+    assert logs == (["audio source failed: drain failure"] if case == "error" else [])
+
+
+def test_recording_gate_polls_empty_queue_until_late_audio(state, monkeypatch, recording_harness):
+    """An empty poll after release is not source exhaustion; late chunks keep their order."""
+    clock, sleeps, playback, logs = recording_harness
+    live = [True]
+    task = []
+    polls = []
+    real_queue = speak.queue.Queue
+
+    class DeferredThread:
+        def __init__(self, target, args, daemon):
+            task.append((target, args))
+
+        def start(self):
+            live[0] = False
+
+    class LateQueue(real_queue):
+        def get(self, block=True, timeout=None):
+            if timeout is not None:
+                polls.append(timeout)
+                if len(polls) == 1:
+                    clock.advance(timeout)
+                    raise speak.queue.Empty
+                if len(polls) == 2:
+                    target, args = task.pop()
+                    target(*args)
+            return super().get(block, timeout)
+
+    monkeypatch.setattr(speak.threading, "Thread", DeferredThread)
+    monkeypatch.setattr(speak.queue, "Queue", LateQueue)
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: live[0])
+    result = speak._play_stream(iter([WAV_A, WAV_B]), speak.resolve_settings({}, "Linux"), 0)
+    assert playback == [(0.25, WAV_A), (0.25, WAV_B)]
+    assert result[0] == 2
+    assert polls == [speak.RECORDING_HOLD_POLL] * 4
+    assert not task
+
+
+@pytest.mark.parametrize("deadline", [90, 3])
+def test_recording_final_gate_discards_dequeued_audio_and_keeps_ledger(state, monkeypatch, recording_harness, deadline):
+    """A live claim at the final yield check drops the entire reply and releases main's lock."""
+    clock, sleeps, playback, logs = recording_harness
+    live = [False]
+    real_queue = speak.queue.Queue
+    limit = min(deadline, speak.RECORDING_HOLD_TIMEOUT)
+    transcript = state / "transcript.jsonl"
+    transcript.write_text(_assistant("🔊 deferred reply") + "\n")
+    _write_config(state, monkeypatch, eager=True)
+    speak.append_ledger([speak.seed_marker(str(transcript))])
+    monkeypatch.setattr(speak, "HOOK_BUDGET_S", deadline)
+    monkeypatch.setattr(speak.contracts, "recording_is_live", lambda path: live[0])
+    monkeypatch.setattr(speak, "_get", lambda *args: b'{"streaming":true}')
+    response = io.BytesIO()
+    monkeypatch.setattr(speak, "_open_stream", lambda *args: response)
+
+    def source():
+        live[0] = True
+        yield WAV_A
+        yield WAV_B
+
+    class ImmediateThread:
+        def __init__(self, target, args, daemon):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+            live[0] = False
+
+    class ExpiringQueue(real_queue):
+        def get(self, block=True, timeout=None):
+            chunk = super().get(block, timeout)
+            if timeout is not None:
+                clock.advance(limit)
+                live[0] = True
+            return chunk
+
+    monkeypatch.setattr(speak.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr(speak.queue, "Queue", ExpiringQueue)
+    monkeypatch.setattr(speak, "stream_source", lambda resp: source())
+    payload = json.dumps({"transcript_path": str(transcript), "hook_event_name": "PostToolUse"})
+    monkeypatch.setattr(speak.sys, "stdin", io.StringIO(payload))
+    assert speak.main() == 0
+    assert playback == []
+    reason = ("recording still live after 45s — dropping held utterance" if deadline == 90 else
+              "hold: hook deadline reached while a recording was live — dropping held utterance")
+    assert logs.count(reason) == 1
+    assert response.closed
+    assert not speak._live["files"]
+    assert not (state / "playing.pid").exists()
+    lock = speak.acquire_lock()
+    assert lock is not None
+    speak.release_lock(lock)
+    ledger = (state / "spoken.ledger").read_text()
+    assert ledger
+    live[0] = False
+    monkeypatch.setattr(speak.sys, "stdin", io.StringIO(payload))
+    assert speak.main() == 0
+    assert playback == []
+    assert (state / "spoken.ledger").read_text() == ledger

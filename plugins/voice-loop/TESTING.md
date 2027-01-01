@@ -589,4 +589,8 @@ ledger remains claimed on all three exits.
 The recording-deferral harness cases capture source opening, playback, transcript, ledger and logs
 under a controlled monotonic clock. They cover claim age, PID liveness, polling and waiting logs,
 source end/error, ordered release, whole-buffer discard, takeover, replay suppression and lock
-cleanup. A recording that begins during an already-playing chunk can still overlap that chunk.
+cleanup. They also pin sticky drops without further recorder probes, sleeps or duplicate drop logs;
+drain cancellation before a pull and between pull and publish, with a terminal sentinel even on
+source error; late audio after an empty queue poll; and final pre-yield timeout/deadline discard
+with ledger suppression and lock cleanup. These cases run on Linux without thread-timing races.
+A recording that begins during an already-playing chunk can still overlap that chunk.

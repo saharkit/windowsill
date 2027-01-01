@@ -4446,21 +4446,30 @@ def test_win_pid_is_recorder_plain_guard_returns_false():
 
 
 class TestPragmaCount:
-    """Keep platform-only markers on the shared foreign-call boundaries."""
+    """Forbid growth or relocation of the two shared Windows-only boundaries."""
 
     def test_one_named_windows_only_marker_on_dictate_py(self):
-        """Catch platform decisions leaking back into dictation."""
+        """Forbid Win32 knowledge outside the shared boundary and unexplained marker removal."""
         text = Path(dictate.__file__).read_text(encoding="utf-8")
-        assert "pragma: windows-only" not in text
+        assert "pragma: windows-only" not in text, "Win32 knowledge leaked back into dictate.py"
         text = Path(dictate.contracts.__file__).read_text(encoding="utf-8")
         pragmas = [line for line in text.splitlines() if "pragma: windows-only" in line]
-        assert len(pragmas) == 2
+        assert len(pragmas) == 2, (
+            f"contracts.py carries {len(pragmas)} Windows-only markers, expected exactly 2; "
+            "a higher count means Win32 knowledge leaked out of the boundary; "
+            "a lower count means the file moved without the ratchet."
+        )
+        for line in pragmas:
+            assert "Windows" in line, f"every pragma must name a Windows-only body; got: {line!r}"
 
     def test_the_marker_is_on_the_kernel32_boundary_class(self):
-        """Catch moving the boundary marker onto an unrelated decision."""
+        """Pin both unreachable bodies so the count cannot hide an unrelated marker."""
         text = Path(dictate.contracts.__file__).read_text(encoding="utf-8")
         marked = [line for line in text.splitlines() if "pragma: windows-only" in line]
-        assert any(line.startswith("class _Kernel32:") for line in marked)
+        assert sorted(line.split("  #", 1)[0] for line in marked) == [
+            "class _Kernel32:",
+            "def _windows_process_is_live(pid: int) -> bool:",
+        ], f"Windows-only markers moved off their named boundaries: {marked!r}"
 
 
 class TestMainGuard:
