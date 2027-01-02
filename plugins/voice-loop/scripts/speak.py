@@ -1679,6 +1679,7 @@ class _CancellableTransport(io.RawIOBase):
         """
         super().__init__()
         self._sock = sock
+        self._timeout = getattr(sock, "gettimeout", lambda: None)()
         self.stopped = stopped
         self._socket_io = sock.makefile("rb", buffering=0) if hasattr(sock, "makefile") else None
 
@@ -1701,8 +1702,19 @@ class _CancellableTransport(io.RawIOBase):
         Returns:
             Number of bytes received.
         """
+        if self.stopped.is_set():
+            return 0
+        if self._timeout == 0:
+            return self._sock.recv_into(buf)
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
         while not self.stopped.is_set():
-            ready, _, _ = select.select([self._sock], [], [], RECORDING_HOLD_POLL)
+            wait = RECORDING_HOLD_POLL
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("timed out")
+                wait = min(wait, remaining)
+            ready, _, _ = select.select([self._sock], [], [], wait)
             if ready:
                 return self._sock.recv_into(buf)
         return 0

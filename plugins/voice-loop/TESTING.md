@@ -585,7 +585,8 @@ Incomplete claims receive the shared five-second grace; parseable PIDs use the s
 probe without signalling the recorder. The microphone remains available throughout. An open
 source drains into an ordered buffer during the hold. The earlier of 45 seconds and the hook
 deadline drops that buffer; takeover exits through the existing signal cleanup. Transport
-readiness is polled in bounded slices beneath buffering, so already-buffered HTTP and holder
+readiness is polled beneath buffering in bounded slices under the socket's configured read
+timeout, which still expires, so already-buffered HTTP and holder
 bytes are consumed immediately. Where that raw seam is absent (including the default HTTPS
 handler), cancellation falls back to a best-effort shutdown nudge and a daemon join bounded by
 the remaining hook budget; an abandoned reader never delays lock release. The spoken
