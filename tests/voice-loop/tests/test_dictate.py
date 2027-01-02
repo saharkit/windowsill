@@ -4446,38 +4446,30 @@ def test_win_pid_is_recorder_plain_guard_returns_false():
 
 
 class TestPragmaCount:
-    """The enumerated allow-list: exactly ONE ``pragma: windows-only`` marker, on the raw kernel32
-    boundary class, nowhere else in the file. These markers are NOT coverage exclusions — they are
-    documentation of which region only a Windows runtime can enter — and the count is pinned so a
-    future regression cannot grow that region quietly.
-
-    It was three until the decisions moved off the boundary. Each of the three former markers sat on
-    an ``os.name == "nt"`` body that mixed foreign calls with the choices made about their return
-    values; the choices now live in plain functions that take the boundary as an argument, so the
-    only region left that a non-Windows runtime cannot enter is ``_Kernel32`` itself. A count that
-    climbs back up means Win32 knowledge has leaked out of that class again."""
+    """Forbid growth or relocation of the two shared Windows-only boundaries."""
 
     def test_one_named_windows_only_marker_on_dictate_py(self):
+        """Forbid Win32 knowledge outside the shared boundary and unexplained marker removal."""
         text = Path(dictate.__file__).read_text(encoding="utf-8")
+        assert "pragma: windows-only" not in text, "Win32 knowledge leaked back into dictate.py"
+        text = Path(dictate.contracts.__file__).read_text(encoding="utf-8")
         pragmas = [line for line in text.splitlines() if "pragma: windows-only" in line]
-        assert len(pragmas) == 1, (
-            f"dictate.py carries {len(pragmas)} 'pragma: windows-only' markers, expected exactly 1. "
-            f"It belongs on the kernel32 boundary class and is named in TESTING.md's enumeration; a "
-            f"count higher means a decision moved back onto the boundary, a lower means the file "
-            f"changed without updating the ratchet this test pins."
+        assert len(pragmas) == 2, (
+            f"contracts.py carries {len(pragmas)} Windows-only markers, expected exactly 2; "
+            "a higher count means Win32 knowledge leaked out of the boundary; "
+            "a lower count means the file moved without the ratchet."
         )
-        # The one marker names the same idea it always did — a Windows kernel32 surface no other
-        # runtime can reach — so a future marker on, say, "the clipboard-tiers' macOS branch" reads
-        # at once as wrong: the ratchet's purpose is to forbid those.
         for line in pragmas:
             assert "Windows" in line, f"every pragma must name a Windows-only body; got: {line!r}"
 
     def test_the_marker_is_on_the_kernel32_boundary_class(self):
-        """Mutation gap: the count alone would be satisfied by ONE marker anywhere. The point of the
-        ratchet is WHERE the unreachable region is, so pin the line it sits on."""
-        text = Path(dictate.__file__).read_text(encoding="utf-8")
+        """Pin both unreachable bodies so the count cannot hide an unrelated marker."""
+        text = Path(dictate.contracts.__file__).read_text(encoding="utf-8")
         marked = [line for line in text.splitlines() if "pragma: windows-only" in line]
-        assert marked[0].startswith("class _Kernel32:"), marked[0]
+        assert sorted(line.split("  #", 1)[0] for line in marked) == [
+            "class _Kernel32:",
+            "def _windows_process_is_live(pid: int) -> bool:",
+        ], f"Windows-only markers moved off their named boundaries: {marked!r}"
 
 
 class TestMainGuard:
@@ -6012,6 +6004,7 @@ class TestPidAliveWindowsArm:
         into a traceback.
         """
 
+        __import__("ctypes")
         monkeypatch.setattr(dictate.os, "name", "nt")
         result = dictate._pid_alive(os.getpid())
         monkeypatch.undo()  # restore before asserting, so a failure never reports under a faked os.name

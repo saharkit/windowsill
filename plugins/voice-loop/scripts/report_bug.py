@@ -440,6 +440,11 @@ LOG_RULES: tuple[tuple[str, str | None], ...] = (
     ("stop: the transcript is still growing after ", None),
     ("stop: the transcript was still being written", None),
     ("player failed: ", None),
+    # Recording deferral: hold timing and terminal source errors are metadata only.
+    ("recording live — waiting to speak (", None),
+    ("recording still live after ", None),
+    ("hold: hook deadline reached while a recording was live — dropping held utterance", None),
+    ("audio source failed: ", None),
     ("hook payload was not JSON", None),
     ("no transcript to read: transcript_path=", None),
     ("eager: another firing is speaking", None),
